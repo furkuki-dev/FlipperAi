@@ -1,0 +1,11 @@
+App(
+    appid="fliper_ai",
+    name="FliperAi",
+    apptype=FlipperAppType.EXTERNAL,
+    entry_point="fliper_ai_app",
+    stack_size=4 * 1024,
+    fap_category="Misc",
+    fap_version="1.0",
+    fap_author="FliperAi",
+    fap_description="Local offline Russian AI assistant for Flipper Zero",
+)

@@ -1,0 +1,18 @@
+# База знаний FliperAi (формат: ключевые_слова_через_запятую<TAB>ответ)
+# Путь на SD-карте: /ext/apps_data/fliper_ai/kb.tsv
+инфо,информац,прошивк,верси,билд,сборк,about,обновлен,узнать	Привет! Это место: Settings -> About
+subghz,субггц,радио,пульт,шлагбаум,ворота,частот,433,868	Sub-GHz: меню -> Sub-GHz. Read читает сигнал, Read RAW пишет сырой, Frequency Analyzer ищет частоту.
+nfc,нфс,карта,пропуск,mifare,мифейр,13.56	NFC (13.56 MHz): меню -> NFC -> Read. После чтения можно сохранить и запустить Emulate.
+rfid,рфид,домофон,125,ключ,em4100,hid	125 kHz RFID: меню -> 125 kHz RFID -> Read. Для записи на болванку выбери Saved -> Write.
+ir,ик,инфракрасн,телевизор,кондиционер,пульт	IR: меню -> Infrared -> Universal Remotes для ТВ или Learn New Remote чтобы скопировать свой пульт.
+badusb,бадюсб,скрипт,ducky,клавиатур,usb	BadUSB: клади .txt скрипты в /ext/badusb/ и запускай из меню -> Bad USB (или Bad KB по Bluetooth).
+ibutton,айбаттон,таблетк,dallas,cyfral,metakom	iButton: меню -> iButton -> Read. Приложи ключ к контакту внизу Flipper.
+gpio,гпио,пин,uart,spi,i2c,esp32,плата,wifi	GPIO: меню -> GPIO -> USB-UART Bridge для ESP32/плат. Распиновка подписана на корпусе.
+батар,заряд,процент,аккум,питани,разряд	Заряд: Settings -> Power -> Battery Info. При зависании зажми Left + Back на 5 сек.
+сброс,перезагруз,завис,dfu,восстанов,ребут	Перезагрузка: Left + Back. Режим DFU для прошивки: нажми OK + Back, затем отпусти Back.
+флешк,sd,карт,памят,папк,qflipper	SD-карта: Settings -> Storage. Файлы приложений лежат в /ext/apps/, данные в /ext/apps_data/.
+блютуз,bluetooth,ble,телефон,приложен	Bluetooth: Settings -> Bluetooth -> On, затем подключи телефон через Flipper Mobile App.
+время,дата,часы,будильник	Время и дата: Settings -> System (или синхронизация через Flipper Mobile App).
+громкость,звук,вибро,яркость,подсветк	Звук, вибро и подсветка экрана настраиваются в Settings -> LCD and Notifications.
+имя,ник,переимен,назван	Имя Flipper можно поменять через qFlipper или Settings -> Desktop (в кастомных прошивках).
+язык,русск,клавиатур,шрифт,fliperai	Я FliperAi! Работаю 100% локально. Базу знаний можно дополнить в /ext/apps_data/fliper_ai/kb.tsv.
