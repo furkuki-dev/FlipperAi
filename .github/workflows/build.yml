@@ -23,11 +23,10 @@ jobs:
         run: python -m pip install --upgrade ufbt
 
       - name: Build Flipper Zero app
-        working-directory: fliper_ai
         run: ufbt
 
       - name: Upload .fap artifact
         uses: actions/upload-artifact@v4
         with:
           name: fliper_ai_fap
-          path: fliper_ai/dist/fliper_ai.fap
+          path: dist/fliper_ai.fap
