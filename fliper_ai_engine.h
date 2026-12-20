@@ -177,46 +177,63 @@ static inline bool cp_contains(const uint32_t* hay, size_t hlen, const uint32_t*
     return false;
 }
 
+static inline int ai_keyword_match_score(
+    const uint32_t* query,
+    size_t query_len,
+    const uint32_t* keyword,
+    size_t keyword_len) {
+    size_t query_stem = ai_stem_len(query, query_len);
+    size_t keyword_stem = ai_stem_len(keyword, keyword_len);
+
+    if(cp_eq(query, query_len, keyword, keyword_len)) return 5;
+    if(query_stem >= 3 && keyword_stem >= 3 &&
+       cp_eq(query, query_stem, keyword, keyword_stem)) return 4;
+
+    if(keyword_len >= 3 && query_len >= 3 &&
+       (cp_starts_with(query, query_len, keyword, keyword_len) ||
+        cp_starts_with(keyword, keyword_len, query, query_len))) return 2;
+
+    if(keyword_len >= 4 && query_len >= 4 &&
+       (cp_contains(query, query_len, keyword, keyword_len) ||
+        cp_contains(keyword, keyword_len, query, query_len))) return 1;
+
+    return 0;
+}
+
+// Score each query token only once. This prevents a keyword list containing
+// many synonyms from artificially inflating one answer's score.
 static inline int ai_score_keywords(
     const uint32_t qtoks[FLIPER_AI_MAX_TOKENS][FLIPER_AI_MAX_TOKEN_LEN],
     const size_t qlens[FLIPER_AI_MAX_TOKENS],
     size_t qcount,
     const char* keywords_csv) {
     int score = 0;
-    const char* p = keywords_csv;
 
-    while(*p) {
-        while(*p == ',' || *p == ' ' || *p == '\t') p++;
-        if(!*p) break;
+    for(size_t qi = 0; qi < qcount; qi++) {
+        const char* p = keywords_csv;
+        int best_for_token = 0;
 
-        uint32_t kw[FLIPER_AI_MAX_TOKEN_LEN];
-        size_t kwlen = 0;
-        while(*p && *p != ',' && *p != '\r' && *p != '\n' && *p != '\t') {
-            uint32_t cp = cp_to_lower(utf8_next_cp(&p));
-            if(kwlen < FLIPER_AI_MAX_TOKEN_LEN - 1) {
-                kw[kwlen++] = cp;
+        while(*p) {
+            while(*p == ',' || *p == ' ' || *p == '\t') p++;
+            if(!*p) break;
+
+            uint32_t kw[FLIPER_AI_MAX_TOKEN_LEN];
+            size_t kwlen = 0;
+            while(*p && *p != ',' && *p != '\r' && *p != '\n' && *p != '\t') {
+                uint32_t cp = cp_to_lower(utf8_next_cp(&p));
+                if(kwlen < FLIPER_AI_MAX_TOKEN_LEN - 1) kw[kwlen++] = cp;
+            }
+
+            if(kwlen > 0) {
+                int match = ai_keyword_match_score(qtoks[qi], qlens[qi], kw, kwlen);
+                if(match > best_for_token) best_for_token = match;
+                if(best_for_token == 5) break;
             }
         }
-        if(kwlen == 0) continue;
 
-        size_t kw_stem = ai_stem_len(kw, kwlen);
-        int best_kw = 0;
-
-        for(size_t i = 0; i < qcount; i++) {
-            size_t q_stem = ai_stem_len(qtoks[i], qlens[i]);
-            if(cp_eq(qtoks[i], qlens[i], kw, kwlen)) {
-                if(4 > best_kw) best_kw = 4;
-            } else if(cp_eq(qtoks[i], q_stem, kw, kw_stem) && kw_stem >= 3) {
-                if(3 > best_kw) best_kw = 3;
-            } else if(kwlen >= 3 && (cp_starts_with(qtoks[i], qlens[i], kw, kwlen) ||
-                                     cp_starts_with(kw, kwlen, qtoks[i], qlens[i]))) {
-                if(2 > best_kw) best_kw = 2;
-            } else if(kwlen >= 4 && cp_contains(qtoks[i], qlens[i], kw, kwlen)) {
-                if(1 > best_kw) best_kw = 1;
-            }
-        }
-        score += best_kw;
+        score += best_for_token;
     }
+
     return score;
 }
 

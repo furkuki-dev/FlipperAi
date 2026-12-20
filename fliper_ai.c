@@ -46,7 +46,7 @@ typedef struct {
     bool running;
     bool lang_ru; // true = RU, false = EN
 
-    volatile bool worker_done;
+    bool worker_done;
     uint32_t think_start_tick;
     uint8_t anim_frame;
 
@@ -167,13 +167,11 @@ static void fliper_ai_answer_query(FliperAiApp* app) {
     int best_score = 0;
     char best_sd_answer[ANSWER_BUF_SIZE];
     best_sd_answer[0] = '\0';
-    bool sd_loaded = false;
 
     // 1. Try SD card knowledge base (/ext/apps_data/fliper_ai/kb.tsv) using buffered reader
     Storage* storage = furi_record_open(RECORD_STORAGE);
     File* file = storage_file_alloc(storage);
     if(storage_file_open(file, FLIPER_AI_KB_PATH, FSAM_READ, FSOM_OPEN_EXISTING)) {
-        sd_loaded = true;
         BufferedReader br;
         br.file = file;
         br.pos = 0;
@@ -204,10 +202,11 @@ static void fliper_ai_answer_query(FliperAiApp* app) {
     int builtin_score = ai_query_builtin(qtoks, qlens, qcount, &builtin_ans);
 
     furi_mutex_acquire(app->mutex, FuriWaitForever);
-    app->loaded_from_sd = sd_loaded;
-    if(best_score >= builtin_score && best_score > 0 && best_sd_answer[0] != '\0') {
+    app->loaded_from_sd = false;
+    if(best_score >= 3 && best_score >= builtin_score && best_sd_answer[0] != '\0') {
+        app->loaded_from_sd = true;
         ai_format_reply(app->answer, ANSWER_BUF_SIZE, greeted, best_sd_answer);
-    } else if(builtin_score > 0 && builtin_ans) {
+    } else if(builtin_score >= 3 && builtin_ans) {
         ai_format_reply(app->answer, ANSWER_BUF_SIZE, greeted, builtin_ans);
     } else if(greeted) {
         snprintf(
@@ -227,7 +226,9 @@ static void fliper_ai_answer_query(FliperAiApp* app) {
 static int32_t fliper_ai_worker_cb(void* ctx) {
     FliperAiApp* app = ctx;
     fliper_ai_answer_query(app);
+    furi_mutex_acquire(app->mutex, FuriWaitForever);
     app->worker_done = true;
+    furi_mutex_release(app->mutex);
     return 0;
 }
 
@@ -243,6 +244,13 @@ static void start_thinking(FliperAiApp* app) {
     app->mode = ViewModeThinking;
 
     app->worker = furi_thread_alloc();
+    if(!app->worker) {
+        snprintf(app->answer, ANSWER_BUF_SIZE, "Не удалось запустить AI-поток. Попробуй ещё раз.");
+        wrap_text_lines(app, app->answer);
+        app->mode = ViewModeAnswer;
+        app->worker_done = true;
+        return;
+    }
     furi_thread_set_name(app->worker, "FliperAiWork");
     furi_thread_set_stack_size(app->worker, 3072);
     furi_thread_set_context(app->worker, app);
@@ -522,14 +530,30 @@ static void handle_input_event(FliperAiApp* app, InputEvent* ev) {
 int32_t fliper_ai_app(void* p) {
     UNUSED(p);
     FliperAiApp* app = malloc(sizeof(FliperAiApp));
+    if(!app) return 0;
     memset(app, 0, sizeof(FliperAiApp));
     app->running = true;
     app->lang_ru = true;
     app->mode = ViewModeInput;
     app->mutex = furi_mutex_alloc(FuriMutexTypeNormal);
+    if(!app->mutex) {
+        free(app);
+        return 0;
+    }
     app->event_queue = furi_message_queue_alloc(8, sizeof(InputEvent));
+    if(!app->event_queue) {
+        furi_mutex_free(app->mutex);
+        free(app);
+        return 0;
+    }
 
     app->view_port = view_port_alloc();
+    if(!app->view_port) {
+        furi_message_queue_free(app->event_queue);
+        furi_mutex_free(app->mutex);
+        free(app);
+        return 0;
+    }
     view_port_draw_callback_set(app->view_port, render_callback, app);
     view_port_input_callback_set(app->view_port, input_callback, app);
 
