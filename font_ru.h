@@ -193,6 +193,8 @@ static inline const uint8_t* font5x7_get_glyph(uint32_t cp) {
         return font5x7_cyr[32];
     }
     if(cp == 0x2192) return font5x7_ascii['>' - 0x20]; // →
+    if(cp == 0x2013 || cp == 0x2014) return font5x7_ascii['-' - 0x20]; // – —
+    if(cp == 0x00AB || cp == 0x00BB) return font5x7_ascii['"' - 0x20]; // « »
     return font5x7_ascii['?' - 0x20];
 }
 

@@ -9,7 +9,7 @@
 #define FLIPER_AI_MAX_KB_ENTRIES 64
 #define FLIPER_AI_MAX_TOKENS     16
 #define FLIPER_AI_MAX_TOKEN_LEN  20
-#define FLIPER_AI_MAX_ANSWER     220
+#define FLIPER_AI_MAX_ANSWER     256
 
 typedef struct {
     const char* keywords;
