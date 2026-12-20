@@ -1,0 +1,33 @@
+name: Build FliperAi (.fap)
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install uFBT
+        run: python -m pip install --upgrade ufbt
+
+      - name: Build Flipper Zero app
+        working-directory: fliper_ai
+        run: ufbt
+
+      - name: Upload .fap artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: fliper_ai_fap
+          path: fliper_ai/dist/fliper_ai.fap
