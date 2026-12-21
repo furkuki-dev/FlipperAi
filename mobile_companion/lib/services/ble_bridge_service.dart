@@ -20,6 +20,7 @@ class BleBridgeService {
 
   final FpaiRequestAssembler _assembler = FpaiRequestAssembler();
   bool _busy = false;
+  int _mtuChunk = 20;
   bool connected = false;
   String? deviceName;
 
@@ -33,7 +34,7 @@ class BleBridgeService {
     final sub = FlutterBluePlus.scanResults.listen((results) {
       for (final r in results) {
         final hasService = r.advertisementData.serviceUuids.contains(serviceGuid);
-        final name = r.device.platformName;
+        final name = r.device.platformName.isNotEmpty ? r.device.platformName : r.advertisementData.advName;
         if (hasService || name.toLowerCase().contains('flipper')) {
           found = r.device;
           break;
@@ -61,6 +62,12 @@ class BleBridgeService {
     onLog('Подключение к $deviceName...');
 
     await device.connect(timeout: const Duration(seconds: 10));
+    try {
+      final mtu = await device.requestMtu(247);
+      _mtuChunk = (mtu - 3).clamp(20, 244);
+    } catch (_) {
+      _mtuChunk = 20;
+    }
     _connSub = device.connectionState.listen((state) {
       connected = state == BluetoothConnectionState.connected;
       if (!connected) {
@@ -128,10 +135,8 @@ class BleBridgeService {
 
   Future<void> _writeFramed(Uint8List bytes) async {
     if (_rxChar == null) return;
-    // Chunk safely to 20 bytes (baseline BLE ATT MTU payload)
-    const mtuChunk = 20;
-    for (var offset = 0; offset < bytes.length; offset += mtuChunk) {
-      final end = (offset + mtuChunk < bytes.length) ? offset + mtuChunk : bytes.length;
+    for (var offset = 0; offset < bytes.length; offset += _mtuChunk) {
+      final end = (offset + _mtuChunk < bytes.length) ? offset + _mtuChunk : bytes.length;
       await _rxChar!.write(bytes.sublist(offset, end), withoutResponse: false);
     }
   }
