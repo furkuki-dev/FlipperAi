@@ -421,6 +421,7 @@ class _FlipperPickerSheetState extends State<_FlipperPickerSheet> {
   List<ScannedFlipper> _devices = [];
   bool _scanning = false;
   String? _connectingId;
+  String? _errorText;
 
   @override
   void initState() {
@@ -452,12 +453,27 @@ class _FlipperPickerSheetState extends State<_FlipperPickerSheet> {
   }
 
   Future<void> _connect(ScannedFlipper item) async {
-    setState(() => _connectingId = item.device.remoteId.str);
-    final res = await widget.ble.connectToDevice(item.device);
+    setState(() {
+      _connectingId = item.device.remoteId.str;
+      _errorText = null;
+    });
+    BridgeConnectionResult res = BridgeConnectionResult.failed;
+    try {
+      res = await widget.ble.connectToDevice(item.device);
+    } catch (e) {
+      if (mounted) {
+        setState(() => _errorText = 'Ошибка подключения: $e');
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _connectingId = null);
+      }
+    }
     if (!mounted) return;
-    setState(() => _connectingId = null);
     if (res != BridgeConnectionResult.failed) {
       widget.onConnected(res);
+    } else if (_errorText == null) {
+      setState(() => _errorText = 'Не удалось подключиться. Попробуй снова.');
     }
   }
 
@@ -507,6 +523,13 @@ class _FlipperPickerSheetState extends State<_FlipperPickerSheet> {
                       : 'Нажми на свой Flipper, чтобы подключиться:'),
               style: const TextStyle(color: Colors.white70, fontSize: 13),
             ),
+            if (_errorText != null) ...[
+              const SizedBox(height: 8),
+              Text(
+                _errorText!,
+                style: const TextStyle(color: Colors.redAccent, fontSize: 12),
+              ),
+            ],
             const SizedBox(height: 12),
             if (_scanning && _devices.isEmpty)
               const Padding(
