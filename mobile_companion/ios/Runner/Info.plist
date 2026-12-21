@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDisplayName</key>
+    <string>FliperAi Bridge</string>
+    <key>CFBundleName</key>
+    <string>fliper_ai_companion</string>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>FliperAi использует Bluetooth для передачи вопросов и ответов между телефоном и Flipper Zero.</string>
+    <key>NSBluetoothPeripheralUsageDescription</key>
+    <string>FliperAi подключается к сервису FPAI/1 на Flipper Zero.</string>
+    <key>UILaunchStoryboardName</key>
+    <string>LaunchScreen</string>
+    <key>UIMainStoryboardFile</key>
+    <string>Main</string>
+</dict>
+</plist>
