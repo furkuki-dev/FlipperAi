@@ -6,9 +6,34 @@ import '../protocol/fpai_protocol.dart';
 typedef BridgeLogCallback = void Function(String line);
 typedef BridgeQueryHandler = Future<String> Function(String query);
 
+class ScannedFlipper {
+  final BluetoothDevice device;
+  final String name;
+  final int rssi;
+  final bool hasFpaiService;
+  final bool hasSerialService;
+
+  const ScannedFlipper({
+    required this.device,
+    required this.name,
+    required this.rssi,
+    required this.hasFpaiService,
+    required this.hasSerialService,
+  });
+}
+
+enum BridgeConnectionResult {
+  fpaiReady,
+  connectedNoFpaiService,
+  failed,
+}
+
 /// BLE GATT bridge between Flipper Zero and FliperAi Mobile Companion.
 /// Matches UUIDs in phone_bridge_protocol.h.
 class BleBridgeService {
+  static const String flipperSerialServiceUuid =
+      '8fe5b3d5-2e7f-4a98-2a48-7acc60fe0000';
+
   final BridgeLogCallback onLog;
   final BridgeQueryHandler onQuery;
 
@@ -21,56 +46,124 @@ class BleBridgeService {
   final FpaiRequestAssembler _assembler = FpaiRequestAssembler();
   bool _busy = false;
   int _mtuChunk = 20;
+
   bool connected = false;
+  bool fpaiReady = false;
   String? deviceName;
 
   BleBridgeService({required this.onLog, required this.onQuery});
 
-  Future<void> scanAndConnect() async {
-    onLog('Поиск Flipper Zero (FPAI/1)...');
-    final serviceGuid = Guid(FpaiProtocol.serviceUuid);
-
-    BluetoothDevice? found;
-    final sub = FlutterBluePlus.scanResults.listen((results) {
-      for (final r in results) {
-        final hasService = r.advertisementData.serviceUuids.contains(serviceGuid);
-        final name = r.device.platformName.isNotEmpty ? r.device.platformName : r.advertisementData.advName;
-        if (hasService || name.toLowerCase().contains('flipper')) {
-          found = r.device;
-          break;
-        }
+  /// Wait for iOS/Android Bluetooth adapter to settle (fixes CBManagerStateUnknown).
+  Future<bool> ensureAdapterReady({Duration timeout = const Duration(seconds: 6)}) async {
+    try {
+      final state = await FlutterBluePlus.adapterState
+          .firstWhere((s) => s != BluetoothAdapterState.unknown)
+          .timeout(timeout);
+      if (state == BluetoothAdapterState.on) return true;
+      if (state == BluetoothAdapterState.off) {
+        onLog('Bluetooth выключен. Включи Bluetooth в настройках телефона.');
+      } else if (state == BluetoothAdapterState.unauthorized) {
+        onLog('Нет разрешения на Bluetooth. Разреши доступ в настройках iOS/Android.');
+      } else {
+        onLog('Bluetooth недоступен ($state).');
       }
-    });
-
-    await FlutterBluePlus.startScan(timeout: const Duration(seconds: 6));
-    await Future<void>.delayed(const Duration(seconds: 6));
-    await FlutterBluePlus.stopScan();
-    await sub.cancel();
-
-    if (found == null) {
-      onLog('Flipper Zero с сервисом FPAI/1 не найден.');
-      return;
+      return false;
+    } on TimeoutException {
+      onLog('Bluetooth не успел включиться. Попробуй ещё раз.');
+      return false;
     }
-
-    await connectToDevice(found!);
   }
 
-  Future<void> connectToDevice(BluetoothDevice device) async {
+  /// Start scanning and emit live sorted Flipper Zero candidates.
+  Future<void> startDiscovery({
+    required void Function(List<ScannedFlipper> devices) onDevices,
+    Duration timeout = const Duration(seconds: 8),
+  }) async {
+    final ready = await ensureAdapterReady();
+    if (!ready) return;
+
+    final fpaiGuid = Guid(FpaiProtocol.serviceUuid);
+    final serialGuid = Guid(flipperSerialServiceUuid);
+    final map = <String, ScannedFlipper>{};
+
+    await stopDiscovery();
+
+    final sub = FlutterBluePlus.scanResults.listen((results) {
+      for (final r in results) {
+        final advName = r.advertisementData.advName;
+        final platName = r.device.platformName;
+        final name = platName.isNotEmpty ? platName : advName;
+        final hasFpai = r.advertisementData.serviceUuids.contains(fpaiGuid);
+        final hasSerial = r.advertisementData.serviceUuids.contains(serialGuid);
+        final looksLikeFlipper = hasFpai ||
+            hasSerial ||
+            name.toLowerCase().contains('flipper');
+
+        if (!looksLikeFlipper) continue;
+
+        final id = r.device.remoteId.str;
+        map[id] = ScannedFlipper(
+          device: r.device,
+          name: name.isNotEmpty ? name : 'Flipper Zero',
+          rssi: r.rssi,
+          hasFpaiService: hasFpai,
+          hasSerialService: hasSerial,
+        );
+      }
+
+      final sorted = map.values.toList()
+        ..sort((a, b) {
+          if (a.hasFpaiService != b.hasFpaiService) {
+            return a.hasFpaiService ? -1 : 1;
+          }
+          return b.rssi.compareTo(a.rssi);
+        });
+      onDevices(sorted);
+    });
+
+    onLog('Поиск Flipper Zero рядом...');
+    await FlutterBluePlus.startScan(timeout: timeout);
+    await Future<void>.delayed(timeout);
+    await sub.cancel();
+    await stopDiscovery();
+  }
+
+  Future<void> stopDiscovery() async {
+    try {
+      await FlutterBluePlus.stopScan();
+    } catch (_) {}
+  }
+
+  Future<BridgeConnectionResult> connectToDevice(BluetoothDevice device) async {
+    await stopDiscovery();
     await disconnect();
+
     _device = device;
-    deviceName = device.platformName.isNotEmpty ? device.platformName : 'Flipper Zero';
+    deviceName =
+        device.platformName.isNotEmpty ? device.platformName : 'Flipper Zero';
     onLog('Подключение к $deviceName...');
 
-    await device.connect(timeout: const Duration(seconds: 10));
+    try {
+      await device.connect(timeout: const Duration(seconds: 10));
+    } catch (e) {
+      onLog('Не удалось подключиться: $e');
+      connected = false;
+      fpaiReady = false;
+      return BridgeConnectionResult.failed;
+    }
+
     try {
       final mtu = await device.requestMtu(247);
       _mtuChunk = (mtu - 3).clamp(20, 244);
     } catch (_) {
       _mtuChunk = 20;
     }
+
     _connSub = device.connectionState.listen((state) {
-      connected = state == BluetoothConnectionState.connected;
-      if (!connected) {
+      final isUp = state == BluetoothConnectionState.connected;
+      connected = isUp;
+      if (!isUp) {
+        fpaiReady = false;
         onLog('Связь потеряна — Flipper перейдёт на LOCAL (в режиме AUTO).');
       }
     });
@@ -89,16 +182,22 @@ class BleBridgeService {
       }
     }
 
+    connected = true;
+
     if (_rxChar == null || _txChar == null) {
-      onLog('Сервис FPAI/1 не найден на устройстве (нужна BLE GATT интеграция в прошивке).');
-      connected = false;
-      return;
+      fpaiReady = false;
+      onLog(
+        'Подключено к $deviceName, но сервис FPAI/1 не найден в прошивке. '
+        'Для живого обмена нужна BLE GATT интеграция в BT-стеке Flipper.',
+      );
+      return BridgeConnectionResult.connectedNoFpaiService;
     }
 
     await _txChar!.setNotifyValue(true);
     _txSub = _txChar!.onValueReceived.listen(_onIncomingChunk);
-    connected = true;
+    fpaiReady = true;
     onLog('Подключено к $deviceName! Мост FPAI/1 активен.');
+    return BridgeConnectionResult.fpaiReady;
   }
 
   Future<void> _onIncomingChunk(List<int> chunk) async {
@@ -112,7 +211,9 @@ class BleBridgeService {
     if (req == null) return;
 
     if (_busy) {
-      await _writeFramed(FpaiProtocol.formatErrResponse(req.id, FpaiProtocol.errBusy));
+      await _writeFramed(
+        FpaiProtocol.formatErrResponse(req.id, FpaiProtocol.errBusy),
+      );
       return;
     }
 
@@ -136,7 +237,8 @@ class BleBridgeService {
   Future<void> _writeFramed(Uint8List bytes) async {
     if (_rxChar == null) return;
     for (var offset = 0; offset < bytes.length; offset += _mtuChunk) {
-      final end = (offset + _mtuChunk < bytes.length) ? offset + _mtuChunk : bytes.length;
+      final end =
+          (offset + _mtuChunk < bytes.length) ? offset + _mtuChunk : bytes.length;
       await _rxChar!.write(bytes.sublist(offset, end), withoutResponse: false);
     }
   }
@@ -156,6 +258,7 @@ class BleBridgeService {
     _rxChar = null;
     _txChar = null;
     connected = false;
+    fpaiReady = false;
     deviceName = null;
   }
 }
