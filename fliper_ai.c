@@ -8,9 +8,12 @@
 
 #include "font_ru.h"
 #include "fliper_ai_engine.h"
+#include "ai_provider.h"
+#include "phone_bridge_protocol.h"
+#include "phone_bridge_framing.h"
 
-#define QUERY_BUF_SIZE   160
-#define ANSWER_BUF_SIZE  256
+#define QUERY_BUF_SIZE   FLIPER_PHONE_MAX_QUERY
+#define ANSWER_BUF_SIZE  FLIPER_PHONE_MAX_RESPONSE
 #define LINE_BUF_SIZE    256
 #define SD_READ_BUF_SIZE 512
 #define MAX_ANSWER_LINES 16
@@ -19,8 +22,8 @@
 #define KB_ROWS 4
 #define KB_COLS 11
 
-#define THINK_MIN_MS     750
-#define THINK_FRAME_MS   80
+#define THINK_MIN_MS   750
+#define THINK_FRAME_MS 80
 
 typedef enum {
     ViewModeInput = 0,
@@ -34,6 +37,12 @@ typedef struct {
     size_t len;
     File* file;
 } BufferedReader;
+
+typedef struct {
+    bool connected;
+    uint32_t next_request_id;
+    char last_error[64];
+} PhoneBridgeState;
 
 typedef struct {
     Gui* gui;
@@ -52,6 +61,9 @@ typedef struct {
 
     int cursor_row;
     int cursor_col;
+
+    AiProviderRouter router;
+    PhoneBridgeState phone_bridge;
 
     char query[QUERY_BUF_SIZE];
     char answer[ANSWER_BUF_SIZE];
@@ -151,16 +163,21 @@ static bool br_read_line(BufferedReader* br, char* buf, size_t max_len) {
     return true;
 }
 
-// Process query: checks SD card kb.tsv first, then built-in fallback KB.
-static void fliper_ai_answer_query(FliperAiApp* app) {
+/* Local AI provider: checks SD card kb.tsv first, then built-in fallback KB. */
+static AiProviderStatus local_ai_request(
+    void* context,
+    const char* query,
+    char* response,
+    size_t response_capacity) {
+    FliperAiApp* app = context;
     uint32_t qtoks[FLIPER_AI_MAX_TOKENS][FLIPER_AI_MAX_TOKEN_LEN];
     size_t qlens[FLIPER_AI_MAX_TOKENS];
-    size_t qcount = ai_tokenize(app->query, qtoks, qlens);
+    size_t qcount = ai_tokenize(query, qtoks, qlens);
 
     if(qcount == 0) {
-        snprintf(app->answer, ANSWER_BUF_SIZE, "Напечатай вопрос, например: где версия прошивки?");
-        wrap_text_lines(app, app->answer);
-        return;
+        snprintf(response, response_capacity, "Напечатай вопрос, например: где версия прошивки?");
+        app->loaded_from_sd = false;
+        return AiProviderStatusOk;
     }
 
     bool greeted = ai_has_greeting(qtoks, qlens, qcount);
@@ -168,7 +185,6 @@ static void fliper_ai_answer_query(FliperAiApp* app) {
     char best_sd_answer[ANSWER_BUF_SIZE];
     best_sd_answer[0] = '\0';
 
-    // 1. Try SD card knowledge base (/ext/apps_data/fliper_ai/kb.tsv) using buffered reader
     Storage* storage = furi_record_open(RECORD_STORAGE);
     File* file = storage_file_alloc(storage);
     if(storage_file_open(file, FLIPER_AI_KB_PATH, FSAM_READ, FSOM_OPEN_EXISTING)) {
@@ -183,12 +199,10 @@ static void fliper_ai_answer_query(FliperAiApp* app) {
             char* tab = strchr(line, '\t');
             if(!tab) continue;
             *tab = '\0';
-            const char* kws = line;
-            const char* ans = tab + 1;
-            int s = ai_score_keywords(qtoks, qlens, qcount, kws);
+            int s = ai_score_keywords(qtoks, qlens, qcount, line);
             if(s > best_score) {
                 best_score = s;
-                strncpy(best_sd_answer, ans, ANSWER_BUF_SIZE - 1);
+                strncpy(best_sd_answer, tab + 1, ANSWER_BUF_SIZE - 1);
                 best_sd_answer[ANSWER_BUF_SIZE - 1] = '\0';
             }
         }
@@ -197,7 +211,6 @@ static void fliper_ai_answer_query(FliperAiApp* app) {
     storage_file_free(file);
     furi_record_close(RECORD_STORAGE);
 
-    // 2. Check built-in fallback KB
     const char* builtin_ans = NULL;
     int builtin_score = ai_query_builtin(qtoks, qlens, qcount, &builtin_ans);
 
@@ -205,19 +218,100 @@ static void fliper_ai_answer_query(FliperAiApp* app) {
     app->loaded_from_sd = false;
     if(best_score >= 3 && best_score >= builtin_score && best_sd_answer[0] != '\0') {
         app->loaded_from_sd = true;
-        ai_format_reply(app->answer, ANSWER_BUF_SIZE, greeted, best_sd_answer);
+        ai_format_reply(response, response_capacity, greeted, best_sd_answer);
     } else if(builtin_score >= 3 && builtin_ans) {
-        ai_format_reply(app->answer, ANSWER_BUF_SIZE, greeted, builtin_ans);
+        ai_format_reply(response, response_capacity, greeted, builtin_ans);
     } else if(greeted) {
         snprintf(
-            app->answer,
-            ANSWER_BUF_SIZE,
+            response,
+            response_capacity,
             "Привет! Я FliperAi. Спроси про прошивку, Sub-GHz, NFC, RFID, IR, BadUSB или GPIO.");
     } else {
         snprintf(
+            response,
+            response_capacity,
+            "Пока не знаю ответа. Добавь его в /ext/apps_data/fliper_ai/kb.tsv!");
+    }
+    furi_mutex_release(app->mutex);
+
+    return AiProviderStatusOk;
+}
+
+/* Phone BLE Bridge provider (protocol FPAI/1).
+ * Note: external .fap apps on Flipper Zero cannot register a custom BLE GATT
+ * service without firmware BT stack integration. This provider prepares the
+ * validated FPAI/1 frame and returns AiProviderStatusUnavailable until a
+ * custom GATT transport is bound, allowing AUTO mode to fall back cleanly to
+ * the local engine.
+ */
+static AiProviderStatus phone_ai_request(
+    void* context,
+    const char* query,
+    char* response,
+    size_t response_capacity) {
+    FliperAiApp* app = context;
+    (void)response;
+    (void)response_capacity;
+
+    uint32_t req_id = ++app->phone_bridge.next_request_id;
+    char framed_req[FLIPER_PHONE_MAX_QUERY + 48];
+    size_t req_len = fpai_format_request(req_id, query, framed_req, sizeof(framed_req));
+    if(req_len == 0) {
+        return AiProviderStatusProtocolError;
+    }
+
+    if(!app->phone_bridge.connected) {
+        snprintf(app->phone_bridge.last_error, sizeof(app->phone_bridge.last_error), "Телефон не подключен");
+        return AiProviderStatusUnavailable;
+    }
+
+    /* Transport hook: send framed_req[0..req_len] via custom BLE GATT TX,
+     * reassemble RX bytes within FLIPER_PHONE_REQUEST_TIMEOUT_MS, and validate
+     * with fpai_parse_response(..., req_id, ...).
+     */
+    return AiProviderStatusUnavailable;
+}
+
+static const char* mode_short_label(AiProviderMode mode) {
+    switch(mode) {
+    case AiProviderModeLocal:
+        return "LOC";
+    case AiProviderModeCloud:
+        return "CLD";
+    case AiProviderModeAuto:
+    default:
+        return "AUTO";
+    }
+}
+
+static void cycle_ai_mode(FliperAiApp* app) {
+    if(app->router.mode == AiProviderModeAuto) {
+        app->router.mode = AiProviderModeLocal;
+    } else if(app->router.mode == AiProviderModeLocal) {
+        app->router.mode = AiProviderModeCloud;
+    } else {
+        app->router.mode = AiProviderModeAuto;
+    }
+}
+
+static void fliper_ai_answer_query(FliperAiApp* app) {
+    char tmp_answer[ANSWER_BUF_SIZE];
+    tmp_answer[0] = '\0';
+
+    AiProviderStatus st = ai_provider_router_request(
+        &app->router, app->query, tmp_answer, sizeof(tmp_answer));
+
+    furi_mutex_acquire(app->mutex, FuriWaitForever);
+    if(st == AiProviderStatusOk && tmp_answer[0] != '\0') {
+        strncpy(app->answer, tmp_answer, ANSWER_BUF_SIZE - 1);
+        app->answer[ANSWER_BUF_SIZE - 1] = '\0';
+    } else if(app->router.mode == AiProviderModeCloud) {
+        snprintf(
             app->answer,
             ANSWER_BUF_SIZE,
-            "Пока не знаю ответа. Добавь его в /ext/apps_data/fliper_ai/kb.tsv!");
+            "Нет связи с телефоном (BLE). Включи AUTO для локального режима.");
+    } else {
+        snprintf(app->answer, ANSWER_BUF_SIZE, "Ошибка AI-маршрутизатора. Попробуй снова.");
     }
     wrap_text_lines(app, app->answer);
     furi_mutex_release(app->mutex);
@@ -297,7 +391,7 @@ static void draw_input_view(Canvas* canvas, FliperAiApp* app) {
             utf8_next_cp(&p);
             chars++;
         }
-        int skip = chars - 19;
+        int skip = chars - 14;
         p = disp;
         while(skip > 0 && *p) {
             utf8_next_cp(&p);
@@ -306,8 +400,16 @@ static void draw_input_view(Canvas* canvas, FliperAiApp* app) {
         disp = p;
         draw_str_ru(canvas, 2, 3, disp);
     } else {
-        draw_str_ru(canvas, 2, 3, "FliperAi: вопрос...");
+        draw_str_ru(canvas, 2, 3, "Вопрос...");
     }
+
+    // Mode pill on top right: [AUTO] / [LOC] / [CLD]
+    const char* mlabel = mode_short_label(app->router.mode);
+    canvas_set_color(canvas, ColorBlack);
+    canvas_draw_box(canvas, 100, 1, 27, 11);
+    canvas_set_color(canvas, ColorWhite);
+    draw_str_ru(canvas, 102, 3, mlabel);
+    canvas_set_color(canvas, ColorBlack);
 
     for(int r = 0; r < 3; r++) {
         for(int c = 0; c < KB_COLS; c++) {
@@ -353,17 +455,15 @@ static void draw_input_view(Canvas* canvas, FliperAiApp* app) {
 }
 
 static void draw_thinking_view(Canvas* canvas, FliperAiApp* app) {
-    // Top bar
     canvas_set_color(canvas, ColorBlack);
     canvas_draw_box(canvas, 0, 0, 128, 11);
     canvas_set_color(canvas, ColorWhite);
     draw_str_ru(canvas, 2, 2, "FliperAi");
+    draw_str_ru(canvas, 100, 2, mode_short_label(app->router.mode));
     canvas_set_color(canvas, ColorBlack);
 
-    // Outer subtle rounded card
     canvas_draw_rframe(canvas, 12, 16, 104, 42, 4);
 
-    // Orbiting 8-dot spinner on the left inside the card
     const int cx = 36;
     const int cy = 35;
     const uint8_t head = app->anim_frame % 8;
@@ -373,30 +473,23 @@ static void draw_thinking_view(Canvas* canvas, FliperAiApp* app) {
         int px = cx + spinner_dx[i];
         int py = cy + spinner_dy[i];
         if(dist == 0) {
-            // Leading dot (biggest)
             canvas_draw_disc(canvas, px, py, 2);
         } else if(dist == 1 || dist == 2) {
-            // Trailing medium dots
             canvas_draw_box(canvas, px - 1, py - 1, 3, 3);
         } else if(dist == 3 || dist == 4) {
-            // Smaller trailing dots
             canvas_draw_box(canvas, px, py, 2, 2);
         } else {
-            // Faint track dots
             canvas_draw_dot(canvas, px, py);
         }
     }
 
-    // Center pulsing dot
     if((app->anim_frame / 2) % 2 == 0) {
         canvas_draw_dot(canvas, cx, cy);
     }
 
-    // Animated "Думаю..." text
     const char* texts[4] = {"Думаю", "Думаю.", "Думаю..", "Думаю..."};
     draw_str_ru(canvas, 56, 31, texts[(app->anim_frame / 2) % 4]);
 
-    // Sliding activity bar along the bottom of the card
     const int bar_x = 22;
     const int bar_y = 50;
     const int bar_w = 84;
@@ -409,7 +502,16 @@ static void draw_answer_view(Canvas* canvas, FliperAiApp* app) {
     canvas_set_color(canvas, ColorBlack);
     canvas_draw_box(canvas, 0, 0, 128, 11);
     canvas_set_color(canvas, ColorWhite);
-    draw_str_ru(canvas, 2, 2, app->loaded_from_sd ? "FliperAi [SD]" : "FliperAi [встроен]");
+
+    const char* header = "FliperAi [LOCAL]";
+    if(app->router.last_source == AiProviderSourcePhone) {
+        header = "FliperAi [PHONE]";
+    } else if(app->router.last_source == AiProviderSourceLocal && app->loaded_from_sd) {
+        header = "FliperAi [SD]";
+    } else if(app->router.last_source == AiProviderSourceNone) {
+        header = "FliperAi [OFFLINE]";
+    }
+    draw_str_ru(canvas, 2, 2, header);
     canvas_set_color(canvas, ColorBlack);
 
     int visible = 4;
@@ -448,7 +550,6 @@ static void handle_input_event(FliperAiApp* app, InputEvent* ev) {
     }
 
     if(app->mode == ViewModeThinking) {
-        // Ignore input while thinking except long Back to exit
         if(ev->type == InputTypeLong && ev->key == InputKeyBack) {
             app->running = false;
         }
@@ -471,7 +572,12 @@ static void handle_input_event(FliperAiApp* app, InputEvent* ev) {
         return;
     }
 
-    // ViewModeInput
+    // ViewModeInput: long Left cycles AUTO -> LOC -> CLD
+    if(ev->type == InputTypeLong && ev->key == InputKeyLeft) {
+        cycle_ai_mode(app);
+        return;
+    }
+
     if(ev->type == InputTypeLong && ev->key == InputKeyOk) {
         start_thinking(app);
         return;
@@ -535,6 +641,17 @@ int32_t fliper_ai_app(void* p) {
     app->running = true;
     app->lang_ru = true;
     app->mode = ViewModeInput;
+
+    AiProvider local_provider = {
+        .request = local_ai_request,
+        .context = app,
+    };
+    AiProvider phone_provider = {
+        .request = phone_ai_request,
+        .context = app,
+    };
+    ai_provider_router_init(&app->router, local_provider, phone_provider);
+
     app->mutex = furi_mutex_alloc(FuriMutexTypeNormal);
     if(!app->mutex) {
         free(app);
