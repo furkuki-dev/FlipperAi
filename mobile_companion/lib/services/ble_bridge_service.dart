@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:async';
 import 'dart:typed_data';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
@@ -144,7 +145,7 @@ class BleBridgeService {
     onLog('Подключение к $deviceName...');
 
     try {
-      await device.connect(timeout: const Duration(seconds: 10));
+      await device.connect(timeout: const Duration(seconds: 15));
     } catch (e) {
       onLog('Не удалось подключиться: $e');
       connected = false;
@@ -152,11 +153,22 @@ class BleBridgeService {
       return BridgeConnectionResult.failed;
     }
 
-    try {
-      final mtu = await device.requestMtu(247);
-      _mtuChunk = (mtu - 3).clamp(20, 244);
-    } catch (_) {
-      _mtuChunk = 20;
+    // Small settle delay so iOS finishes BLE pairing/encryption before GATT discovery.
+    await Future<void>.delayed(const Duration(milliseconds: 500));
+
+    if (Platform.isAndroid) {
+      try {
+        final mtu = await device
+            .requestMtu(247)
+            .timeout(const Duration(seconds: 3));
+        _mtuChunk = (mtu - 3).clamp(20, 244);
+      } catch (_) {
+        _mtuChunk = 20;
+      }
+    } else {
+      // On iOS CoreBluetooth negotiates MTU automatically.
+      final cur = device.mtuNow;
+      _mtuChunk = cur > 23 ? (cur - 3).clamp(20, 244) : 20;
     }
 
     _connSub = device.connectionState.listen((state) {
@@ -168,7 +180,18 @@ class BleBridgeService {
       }
     });
 
-    final services = await device.discoverServices();
+    List<BluetoothService> services = const [];
+    try {
+      services = await device
+          .discoverServices()
+          .timeout(const Duration(seconds: 8));
+    } catch (e) {
+      connected = true;
+      fpaiReady = false;
+      onLog('Подключено к $deviceName, но не удалось прочитать GATT-сервисы: $e');
+      return BridgeConnectionResult.connectedNoFpaiService;
+    }
+
     final serviceGuid = Guid(FpaiProtocol.serviceUuid);
     final rxGuid = Guid(FpaiProtocol.rxUuid);
     final txGuid = Guid(FpaiProtocol.txUuid);
@@ -193,7 +216,13 @@ class BleBridgeService {
       return BridgeConnectionResult.connectedNoFpaiService;
     }
 
-    await _txChar!.setNotifyValue(true);
+    try {
+      await _txChar!.setNotifyValue(true).timeout(const Duration(seconds: 5));
+    } catch (e) {
+      fpaiReady = false;
+      onLog('Подключено к $deviceName, но ошибка подписки FPAI/1 TX: $e');
+      return BridgeConnectionResult.connectedNoFpaiService;
+    }
     _txSub = _txChar!.onValueReceived.listen(_onIncomingChunk);
     fpaiReady = true;
     onLog('Подключено к $deviceName! Мост FPAI/1 активен.');
