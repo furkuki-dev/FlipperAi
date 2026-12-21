@@ -5,6 +5,7 @@
 #include <storage/storage.h>
 #include <string.h>
 #include <stdlib.h>
+#include <stdio.h>
 
 #include "font_ru.h"
 #include "fliper_ai_engine.h"
